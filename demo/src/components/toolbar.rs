@@ -141,7 +141,7 @@ pub fn Toolbar(
                 "Undo"
             }
             span { class: "ml-auto hidden select-none text-xs text-zinc-500 sm:block dark:text-zinc-400",
-                "drag canvas to pan · scroll to zoom · drag between handles to connect · ⌫ deletes · Ctrl+Z undoes"
+                "drag or two-finger scroll to pan · pinch to zoom · drag between handles to connect · ⌫ deletes · Ctrl+Z undoes"
             }
         }
     }

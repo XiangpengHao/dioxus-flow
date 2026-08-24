@@ -76,8 +76,8 @@ pub struct FlowConfig {
     pub pan_on_drag: bool,
     pub zoom_on_scroll: bool,
     /// Scrolling pans instead of zooming; ctrl/meta (a trackpad pinch
-    /// included) zooms about the pointer. Takes precedence over
-    /// `zoom_on_scroll`.
+    /// included) zooms about the pointer. On by default, so a two-finger
+    /// trackpad drag pans. Takes precedence over `zoom_on_scroll`.
     pub pan_on_scroll: bool,
     pub nodes_draggable: bool,
     /// How far (screen px) a press on a node must travel before it moves the
@@ -98,7 +98,7 @@ impl Default for FlowConfig {
             max_zoom: 4.0,
             pan_on_drag: true,
             zoom_on_scroll: true,
-            pan_on_scroll: false,
+            pan_on_scroll: true,
             nodes_draggable: true,
             drag_threshold: 0.0,
             connection_radius: 28.0,

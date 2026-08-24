@@ -1,5 +1,6 @@
 # dioxus-flow
 
+[![Crates.io](https://img.shields.io/crates/v/dioxus-flow.svg)](https://crates.io/crates/dioxus-flow)
 [![CI](https://github.com/XiangpengHao/dioxus-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/XiangpengHao/dioxus-flow/actions/workflows/ci.yml)
 
 A node graph library for [Dioxus](https://dioxuslabs.com), inspired by
@@ -14,8 +15,9 @@ edge, auto layout, minimap, and controls. Run it with `cd demo && dx serve`.*
 
 ## Features
 
-- **Interactive canvas** — drag to pan, scroll to zoom, click or shift-click
-  to select, drag several nodes at once, press Delete to remove.
+- **Interactive canvas** — drag or two-finger scroll to pan, pinch to zoom,
+  click or shift-click to select, drag several nodes at once, press Delete to
+  remove.
 - **Connections** — drag from one handle to another to create an edge. The
   preview line snaps to nearby handles.
 - **Edges** — bezier, straight, or smooth-step. Add labels, arrowheads at

@@ -77,13 +77,15 @@ pub fn Canvas(
     /// Pan the canvas by dragging empty space.
     #[props(default = true)]
     pan_on_drag: bool,
-    /// Zoom with the mouse wheel / trackpad.
+    /// Zoom with the mouse wheel / trackpad. Only consulted when
+    /// `pan_on_scroll` is off.
     #[props(default = true)]
     zoom_on_scroll: bool,
     /// Scrolling pans instead of zooming (shift swaps the axis, ctrl/meta —
-    /// a trackpad pinch included — zooms about the pointer). Takes precedence
-    /// over `zoom_on_scroll`.
-    #[props(default = false)]
+    /// a trackpad pinch included — zooms about the pointer). On by default, so
+    /// a two-finger trackpad drag pans. Takes precedence over
+    /// `zoom_on_scroll`; set it to `false` for wheel-zoom.
+    #[props(default = true)]
     pan_on_scroll: bool,
     /// Master switch for node dragging (read by [`Flow`]'s node layer).
     #[props(default = true)]
@@ -587,11 +589,14 @@ pub fn Flow<T: Clone + PartialEq + 'static>(
     /// Pan the canvas by dragging empty space.
     #[props(default = true)]
     pan_on_drag: bool,
-    /// Zoom with the mouse wheel / trackpad.
+    /// Zoom with the mouse wheel / trackpad. Only consulted when
+    /// `pan_on_scroll` is off.
     #[props(default = true)]
     zoom_on_scroll: bool,
-    /// Scrolling pans instead of zooming (ctrl/meta or a pinch zooms).
-    #[props(default = false)]
+    /// Scrolling pans instead of zooming (ctrl/meta or a pinch zooms). On by
+    /// default, so a two-finger trackpad drag pans; set it to `false` for
+    /// wheel-zoom.
+    #[props(default = true)]
     pan_on_scroll: bool,
     /// Master switch for node dragging (individual nodes can also opt out).
     #[props(default = true)]
