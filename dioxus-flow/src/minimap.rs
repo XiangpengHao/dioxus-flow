@@ -17,24 +17,31 @@ pub fn MiniMap(
     // Panel height + 14px offset + breathing room: fit-view keeps nodes
     // from landing underneath the minimap.
     use_overlay_inset(Side::Bottom, height + 26.0);
-    let geoms = core.geoms.read();
+    // The graph's own bounds, behind a memo. This used to be unioned inline,
+    // which meant walking every node rect on every pan and zoom frame — the
+    // one place a viewport change was doing work proportional to the size of
+    // the graph. It only changes when the graph does.
+    let content = use_memo(move || {
+        let geoms = core.geoms.read();
+        geoms
+            .iter()
+            .map(|geom| geom.rect)
+            .reduce(|acc, rect| acc.union(&rect))
+    });
     let vp = *core.viewport.read();
     let container = *core.container.read();
 
     // An empty graph has nothing to map; a blank card is just noise.
-    if geoms.is_empty() {
+    let Some(content) = *content.read() else {
         return rsx! {};
-    }
+    };
 
     // Visible region of the canvas, in flow coordinates.
     let visible = Rect::from_points(
         vp.screen_to_flow(Point::ZERO),
         (container.width / vp.zoom, container.height / vp.zoom).into(),
     );
-    let mut world = visible;
-    for geom in geoms.iter() {
-        world = world.union(&geom.rect);
-    }
+    let world = content.union(&visible);
     // Pad the world a little so rects don't touch the minimap border.
     let pad = (world.width.max(world.height) * 0.05).max(10.0);
     let world = Rect::new(
@@ -94,23 +101,54 @@ pub fn MiniMap(
     }
 }
 
-/// The node rects, isolated so that panning/zooming — which re-renders the
-/// parent every frame for the viewBox and viewport indicator — only diffs a
-/// handful of attributes instead of rebuilding one rect per node per frame.
+/// The node rects, as two paths: one for the graph, one for what is selected.
+///
+/// The minimap is the one layer that cannot be tiled away, because showing
+/// everything at once is its whole job — so instead it draws everything with
+/// as few elements as possible. One `<rect>` per node put 20 000 elements on
+/// the page and re-rastered all of them whenever the viewBox moved; two paths
+/// carry the same ink. Splitting by selection rather than emitting one path
+/// per node is what keeps the selected nodes styleable.
+///
+/// Isolated from [`MiniMap`] so panning and zooming — which re-render the
+/// parent every frame for the viewBox and the viewport indicator — diff a
+/// couple of `d` attributes instead of rebuilding the graph.
 #[component]
 fn MiniMapNodes() -> Element {
     let core = use_context::<FlowCore>();
-    let geoms = core.geoms.read();
-    rsx! {
+    let paths = use_memo(move || {
+        let geoms = core.geoms.read();
+        let mut plain = String::new();
+        let mut selected = String::new();
         for geom in geoms.iter() {
-            rect {
-                class: if geom.selected { "df-minimap-node df-selected" } else { "df-minimap-node" },
-                x: geom.rect.x,
-                y: geom.rect.y,
-                width: geom.rect.width,
-                height: geom.rect.height,
-                rx: 2.0,
+            let r = geom.rect;
+            if !(r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite())
+            {
+                continue;
             }
+            let into = if geom.selected {
+                &mut selected
+            } else {
+                &mut plain
+            };
+            // One closed subpath per node. Subpaths do not join, so a fill of
+            // many rectangles is exactly what one rectangle each would draw.
+            use std::fmt::Write;
+            let _ = write!(
+                into,
+                "M{} {}h{}v{}h{}z",
+                r.x, r.y, r.width, r.height, -r.width
+            );
+        }
+        (plain, selected)
+    });
+    let (plain, selected) = paths.read().clone();
+    rsx! {
+        if !plain.is_empty() {
+            path { class: "df-minimap-node", d: plain }
+        }
+        if !selected.is_empty() {
+            path { class: "df-minimap-node df-selected", d: selected }
         }
     }
 }
