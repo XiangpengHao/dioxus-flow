@@ -30,6 +30,10 @@ fn client_point(coords: dioxus::html::geometry::ClientPoint) -> Point {
 pub(crate) fn NodeItem<T: Clone + PartialEq + 'static>(
     nodes: Signal<Vec<Node<T>>>,
     node: Node<T>,
+    /// Origin of the tile this node is rendered in — its containing block, so
+    /// the node's own offset is measured from here rather than from the canvas.
+    #[props(default)]
+    origin: Point,
     node_view: Option<Callback<NodeViewCtx<T>, Element>>,
     on_node_click: Option<EventHandler<Id>>,
 ) -> Element {
@@ -57,8 +61,8 @@ pub(crate) fn NodeItem<T: Clone + PartialEq + 'static>(
         .unwrap_or_default();
     let style = format!(
         "transform:translate({}px,{}px);z-index:{};{}{}",
-        node.position.x,
-        node.position.y,
+        node.position.x - origin.x,
+        node.position.y - origin.y,
         if dragging || node.selected { 1000 } else { 0 },
         size_style,
         node.style.as_deref().unwrap_or_default(),
@@ -195,6 +199,14 @@ fn store_measured<T: Clone + PartialEq + 'static>(
     id: &Id,
     size: Size,
 ) {
+    // A node in a tile the browser has skipped has no box at all, and reports
+    // itself as empty. Believing that would collapse the node's rect and drag
+    // every edge that lands on it to a point — so an empty measurement is
+    // taken as "not measurable right now", not as a size. Real nodes are never
+    // empty; the measurement arrives again when the tile comes back.
+    if !(size.width > 0.0 && size.height > 0.0) {
+        return;
+    }
     let changed = nodes
         .peek()
         .iter()

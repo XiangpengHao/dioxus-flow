@@ -45,6 +45,7 @@ pub mod ports;
 pub mod press;
 pub mod settle;
 mod state;
+mod tile;
 mod types;
 
 pub use background::{Background, BackgroundVariant};

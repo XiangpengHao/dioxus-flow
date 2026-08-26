@@ -703,19 +703,69 @@ pub fn Flow<T: Clone + PartialEq + 'static>(
         }
     });
 
-    // Initial fit-view: wait until the container and all nodes are measured.
-    let mut did_initial_fit = use_signal(|| false);
+    // Initial fit-view.
+    //
+    // This used to wait for every node to report a measured size, which cannot
+    // work now that the node layer is tiled: a tile the viewport cannot see is
+    // never laid out, so the nodes in it never measure, and the fit would wait
+    // forever. (The same wait could already hang on a node that was simply
+    // unmeasurable.) Instead, fit to the best rects available — `Node::rect`
+    // falls back to a declared or default size — and fit again as real
+    // measurements arrive, until the bounds stop moving.
+    //
+    // Re-fitting is bounded twice over: it stops as soon as the bounds settle,
+    // and it never survives the first gesture, so it cannot fight the user for
+    // control of the viewport.
+    let mut fits = use_signal(|| 0u8);
+    // Both inputs to the fit, so that either one still settling re-fits. The
+    // container matters as much as the bounds: a canvas whose height arrives a
+    // frame after its width would otherwise be fitted against, and kept at,
+    // the wrong viewport.
+    let mut fitted: Signal<Option<(Rect, Rect)>> = use_signal(|| None);
+    let mut touched = use_signal(|| false);
+    use_effect(move || {
+        if let Some(core) = *attach_core.read() {
+            if *core.interaction.read() != Interaction::None {
+                touched.set(true);
+            }
+        }
+    });
     use_effect(move || {
         let Some(core) = *attach_core.read() else {
             return;
         };
-        let container_ready = core.container.read().width > 0.0;
-        let geoms = geoms.read();
-        let nodes_ready = !geoms.is_empty() && geoms.iter().all(|g| g.measured);
-        if fit_view && !*did_initial_fit.peek() && container_ready && nodes_ready {
-            did_initial_fit.set(true);
-            core.fit_view(0);
+        if !fit_view || *touched.peek() {
+            return;
         }
+        let container = *core.container.read();
+        let bounds = geoms
+            .read()
+            .iter()
+            .map(|geom| geom.rect)
+            .reduce(|acc, rect| acc.union(&rect));
+        let Some(bounds) = bounds else { return };
+        if container.width <= 0.0 || container.height <= 0.0 {
+            return;
+        }
+        // A first fit, then again only while either input is still moving
+        // under it. Twelve is far more than settling takes, and caps any
+        // chance of a loop.
+        let same = |a: Rect, b: Rect| {
+            (a.x - b.x).abs() < 1.0
+                && (a.y - b.y).abs() < 1.0
+                && (a.width - b.width).abs() < 1.0
+                && (a.height - b.height).abs() < 1.0
+        };
+        let settled = fitted
+            .peek()
+            .is_some_and(|(b, c)| same(b, bounds) && same(c, container));
+        if settled || *fits.peek() >= 12 {
+            return;
+        }
+        let done = *fits.peek();
+        fitted.set(Some((bounds, container)));
+        fits.set(done + 1);
+        core.fit_view(0);
     });
 
     let on_drag_move = use_callback(move |flow: Point| {
@@ -947,25 +997,79 @@ pub fn WorldLayer(class: Option<String>, children: Element) -> Element {
     }
 }
 
+/// The nodes, grouped into world tiles.
+///
+/// The grouping is what lets a browser skip the graph it cannot see: panning
+/// costs the same with 60 nodes on screen as with 950, because the engine
+/// walks every node subtree under the viewport transform either way. A tile
+/// carries `content-visibility: auto`, so one box off screen stands in for
+/// everything inside it. See [`crate::tile`].
 #[component]
 fn NodesLayer<T: Clone + PartialEq + 'static>(
     nodes: Signal<Vec<Node<T>>>,
     node_view: Option<Callback<NodeViewCtx<T>, Element>>,
     on_node_click: Option<EventHandler<Id>>,
 ) -> Element {
+    let core = use_context::<FlowCore>();
+    let tiles = use_memo(move || {
+        let nodes = nodes.read();
+        // A node that has to paint above the graph raises its tile, because
+        // containment makes each tile a stacking context and a raised node can
+        // otherwise only rise above its own tile's siblings. Read inside the
+        // memo, not captured from the render: a memo's closure is built once,
+        // so a value captured here would be the one it saw on first render
+        // forever, and a dragged node would never raise its tile.
+        let grabbed = (*core.interaction.read() == Interaction::DragNode)
+            .then(|| core.drag.peek().grabs.clone());
+        crate::tile::tiles(nodes.iter().map(|node| {
+            let raised = node.selected
+                || grabbed
+                    .as_ref()
+                    .is_some_and(|grabs| grabs.iter().any(|(id, _)| id == &node.id));
+            (node.rect(), raised)
+        }))
+    });
+    // One borrow for the whole layer rather than one per node.
+    let all = nodes.read();
     rsx! {
         div { class: "df-nodes",
-            for node in nodes.read().iter() {
-                NodeItem::<T> {
-                    key: "{node.id}",
-                    nodes,
-                    node: node.clone(),
-                    node_view,
-                    on_node_click,
+            for tile in tiles.read().iter() {
+                div {
+                    key: "{tile.cell.0},{tile.cell.1}",
+                    class: if tile.raised { "df-tile df-raised" } else { "df-tile" },
+                    style: tile_style(tile),
+                    for node in tile.members.iter().filter_map(|&i| all.get(i)) {
+                        NodeItem::<T> {
+                            key: "{node.id}",
+                            nodes,
+                            node: node.clone(),
+                            origin: tile.origin(),
+                            node_view,
+                            on_node_click,
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/// A tile's box, and the promise that lets the engine skip it.
+///
+/// `contain-intrinsic-size` is the tile's own measured box rather than a
+/// guess: a skipped tile then reserves exactly the space it will occupy once
+/// it comes back, so scrolling past one never shifts the graph.
+fn tile_style(tile: &crate::tile::Tile) -> String {
+    format!(
+        "transform:translate({}px,{}px);width:{}px;height:{}px;\
+         contain-intrinsic-size:{}px {}px;",
+        tile.rect.x,
+        tile.rect.y,
+        tile.rect.width,
+        tile.rect.height,
+        tile.rect.width,
+        tile.rect.height,
+    )
 }
 
 #[component]
@@ -1024,23 +1128,52 @@ fn EdgesLayer(
         })
         .collect();
 
+    // Grouped into the same world tiles the nodes use, for the same reason:
+    // one `<svg>` off screen stands in for everything drawn inside it. A tile
+    // clips, so it is sized from `edge_bounds` — the box the curve is
+    // guaranteed to stay inside, bulge included — rather than from the
+    // anchors.
+    let tiles = crate::tile::tiles(items.iter().map(|item| {
+        let (edge, source, source_side, target, target_side, source_rect, target_rect) = item;
+        let geo = crate::path::EdgeGeometry::new(*source, *source_side, *target, *target_side)
+            .with_rects(*source_rect, *target_rect);
+        (crate::path::edge_bounds(edge.kind, &geo), edge.selected)
+    }));
+
     rsx! {
         // Decorative for assistive tech: nodes expose the graph's content,
         // and edge hit-paths are pointer-only.
-        svg { class: "df-edges", "aria-hidden": "true",
-            defs { EdgeMarkers { iid: core.iid } }
-            for (edge, source, source_side, target, target_side, source_rect, target_rect) in items {
-                EdgeItem {
-                    key: "{edge.id}",
-                    edge,
-                    source,
-                    source_side,
-                    target,
-                    target_side,
-                    source_rect,
-                    target_rect,
-                    edge_view,
-                    on_edge_click,
+        div { class: "df-edges", "aria-hidden": "true",
+            // The markers live in their own zero-size svg: `url(#…)` resolves
+            // across the whole document, so one copy serves every tile.
+            svg { class: "df-edge-defs",
+                defs { EdgeMarkers { iid: core.iid } }
+            }
+            for tile in tiles.iter() {
+                svg {
+                    key: "{tile.cell.0},{tile.cell.1}",
+                    class: if tile.raised { "df-edge-tile df-raised" } else { "df-edge-tile" },
+                    // A viewBox in world units means the paths inside need no
+                    // rewriting: they stay in the coordinates everything else
+                    // in the flow is expressed in.
+                    view_box: "{tile.rect.x} {tile.rect.y} {tile.rect.width} {tile.rect.height}",
+                    style: tile_style(tile),
+                    for &i in tile.members.iter() {
+                        if let Some((edge, source, source_side, target, target_side, source_rect, target_rect)) = items.get(i) {
+                            EdgeItem {
+                                key: "{edge.id}",
+                                edge: edge.clone(),
+                                source: *source,
+                                source_side: *source_side,
+                                target: *target,
+                                target_side: *target_side,
+                                source_rect: *source_rect,
+                                target_rect: *target_rect,
+                                edge_view,
+                                on_edge_click,
+                            }
+                        }
+                    }
                 }
             }
         }

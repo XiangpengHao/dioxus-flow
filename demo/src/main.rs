@@ -161,7 +161,7 @@ fn stress_count() -> Option<usize> {
             .next()?
             .parse()
             .ok()?;
-        return Some(n.clamp(1, 5000));
+        return Some(n.clamp(1, 50000));
     }
     #[cfg(not(target_arch = "wasm32"))]
     None

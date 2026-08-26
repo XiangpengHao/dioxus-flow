@@ -57,6 +57,42 @@ fn fmt(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// A box the drawn edge is guaranteed to stay inside.
+///
+/// This is what lets edges be grouped into tiles that clip (see
+/// [`crate::tile`]): a bound that merely covered the endpoints would slice the
+/// bulge off every curve. It is deliberately conservative — never tight, never
+/// too small.
+///
+/// A cubic bezier is contained in the convex hull of its control points, so
+/// their bounding box bounds the curve exactly. The step routing only ever
+/// leaves the endpoints' box by its stub, and the straight path not at all.
+pub fn edge_bounds(kind: EdgeKind, geo: &EdgeGeometry) -> Rect {
+    let mut points = vec![geo.source, geo.target];
+    match kind {
+        EdgeKind::Bezier => {
+            points.push(control_point(geo.source, geo.source_side, geo.target, 0.25));
+            points.push(control_point(geo.target, geo.target_side, geo.source, 0.25));
+        }
+        EdgeKind::Straight => {}
+        EdgeKind::SmoothStep => points.extend(step_points(geo, 20.0)),
+    }
+    let mut bounds = Rect::new(points[0].x, points[0].y, 0.0, 0.0);
+    for point in &points[1..] {
+        bounds = bounds.union(&Rect::new(point.x, point.y, 0.0, 0.0));
+    }
+    // `fmt` rounds every coordinate it writes into the path, which can place a
+    // drawn point a rounding step outside the exact hull. Grow by that step so
+    // the bound holds what is drawn, not what was computed.
+    const ROUNDING: f64 = 0.01;
+    Rect::new(
+        bounds.x - ROUNDING,
+        bounds.y - ROUNDING,
+        bounds.width + 2.0 * ROUNDING,
+        bounds.height + 2.0 * ROUNDING,
+    )
+}
+
 /// Distance a bezier control point extends from its anchor. Mirrors
 /// react-flow: half the forward distance, or a curvature-scaled pullback when
 /// the target lies "behind" the anchor.
@@ -389,6 +425,81 @@ mod tests {
 
     fn geo(s: (f64, f64), ss: Side, t: (f64, f64), ts: Side) -> EdgeGeometry {
         EdgeGeometry::new(s.into(), ss, t.into(), ts)
+    }
+
+    /// Every number in a path's `d`, as the points they describe. All three
+    /// path kinds emit plain `x,y` pairs, so this reads the curve back out of
+    /// what is actually drawn rather than trusting the maths twice.
+    fn drawn_points(d: &str) -> Vec<Point> {
+        let numbers: Vec<f64> = d
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        numbers
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| Point::new(c[0], c[1]))
+            .collect()
+    }
+
+    /// The property that lets edges live in tiles that clip: whatever is
+    /// drawn, the bound contains it. Swept over every kind, every pair of
+    /// sides, and endpoints in every relative direction — including the
+    /// backwards case, where the curve loops out behind its own anchor.
+    #[test]
+    fn the_bound_contains_everything_drawn() {
+        let sides = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+        let kinds = [EdgeKind::Bezier, EdgeKind::Straight, EdgeKind::SmoothStep];
+        let offsets = [
+            (0.0, 0.0),
+            (200.0, 0.0),
+            (-200.0, 0.0),
+            (0.0, 200.0),
+            (0.0, -200.0),
+            (300.0, 180.0),
+            (-300.0, 180.0),
+            (300.0, -180.0),
+            (-300.0, -180.0),
+            (12.0, 5.0),
+            (-7.0, -3.0),
+            (1200.0, -900.0),
+        ];
+        for kind in kinds {
+            for ss in sides {
+                for ts in sides {
+                    for (dx, dy) in offsets {
+                        let g = geo((140.0, 90.0), ss, (140.0 + dx, 90.0 + dy), ts);
+                        let bounds = edge_bounds(kind, &g);
+                        for p in drawn_points(&edge_path(kind, &g).d) {
+                            assert!(
+                                p.x >= bounds.x - 1e-6
+                                    && p.x <= bounds.max_x() + 1e-6
+                                    && p.y >= bounds.y - 1e-6
+                                    && p.y <= bounds.max_y() + 1e-6,
+                                "{kind:?} {ss:?}->{ts:?} d=({dx},{dy}): drawn {p:?} \
+                                 escapes bound {bounds:?}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A bound is a box, not a point: it stays usable even when the two
+    /// anchors coincide.
+    #[test]
+    fn a_degenerate_edge_still_has_a_finite_bound() {
+        for kind in [EdgeKind::Bezier, EdgeKind::Straight, EdgeKind::SmoothStep] {
+            let bounds = edge_bounds(
+                kind,
+                &geo((10.0, 10.0), Side::Right, (10.0, 10.0), Side::Left),
+            );
+            assert!(bounds.x.is_finite() && bounds.y.is_finite());
+            assert!(bounds.width.is_finite() && bounds.height.is_finite());
+            assert!(bounds.width >= 0.0 && bounds.height >= 0.0);
+        }
     }
 
     fn assert_no_reversals(pts: &[Point]) {

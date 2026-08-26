@@ -111,10 +111,60 @@
   pointer-events: none;
 }
 
+/* Markers only; nothing is drawn here, but `url(#…)` from any tile finds it. */
+.df-edge-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+/* One tile's worth of edges. Sized and viewBoxed to the box the curves are
+ * guaranteed to stay inside, so clipping — which `content-visibility` brings
+ * with it — never cuts a curve. */
+.df-edge-tile {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  content-visibility: auto;
+}
+
+/* A selected edge has to be able to paint over its neighbours, and each tile
+ * is its own stacking context. */
+.df-edge-tile.df-raised {
+  z-index: 1;
+}
+
 .df-nodes {
   position: absolute;
   top: 0;
   left: 0;
+}
+
+/* One group of neighbouring items, sized to contain them outright.
+ * `content-visibility: auto` is the whole point: a tile the viewport cannot
+ * see is not laid out or painted, so panning a large graph stops costing one
+ * subtree walk per node. `contain-intrinsic-size` is set per tile, to the
+ * box it actually occupies, so skipping one never shifts the graph. */
+.df-tile {
+  position: absolute;
+  top: 0;
+  left: 0;
+  content-visibility: auto;
+  /* A tile is a box the size of the group it holds, so unlike the nodes it
+   * contains it covers the empty paper between them. Left hit-testable it
+   * would swallow every press that was meant for the canvas or for an edge
+   * underneath — panning by dragging the paper, and clicking an edge, both
+   * break in the gaps between nodes. The nodes take their own presses back. */
+  pointer-events: none;
+}
+
+/* Containment makes every tile a stacking context, so a node that has to
+ * paint above the graph — dragged, or selected — can only rise above its own
+ * tile's siblings. Its tile has to rise with it. */
+.df-tile.df-raised {
+  z-index: 1000;
 }
 
 /* World-space overlay layers: same transform as .df-viewport, drawn over it. */
@@ -136,6 +186,8 @@
   cursor: grab;
   animation: df-node-enter 220ms ease-out;
   outline: none;
+  /* Taken back from the tile, which has to stay transparent to pointers. */
+  pointer-events: auto;
 }
 
 .df-node:focus-visible {
