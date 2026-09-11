@@ -166,6 +166,20 @@ fn step_points(geo: &EdgeGeometry, stub: f64) -> Vec<Point> {
     let t = geo.target;
     let ss = geo.source_side;
     let ts = geo.target_side;
+    // Facing handles share the forward gap. Fixed stubs can cross in a
+    // narrow gap and incorrectly send a forward edge around the nodes.
+    // Back-edges and same/mixed-side connections retain their clearance.
+    let stub = if ss.opposite() == ts {
+        let normal = ss.normal();
+        let gap = (t.x - s.x) * normal.x + (t.y - s.y) * normal.y;
+        if gap >= 0.0 {
+            stub.min(gap / 2.0)
+        } else {
+            stub
+        }
+    } else {
+        stub
+    };
     let s2 = s + ss.normal() * stub;
     let t2 = t + ts.normal() * stub;
     // Clearance boxes: node bounds grown by the stub so corridors keep stub
@@ -184,12 +198,12 @@ fn step_points(geo: &EdgeGeometry, stub: f64) -> Vec<Point> {
     let mut pts = vec![s, s2];
     match (ss, ts) {
         // Opposite horizontal sides: straight-through when the target lies
-        // ahead of the source stub, otherwise around via a clear row.
+        // ahead of the source anchor, otherwise around via a clear row.
         (Side::Right, Side::Left) | (Side::Left, Side::Right) => {
             let forward = if ss == Side::Right {
-                t2.x >= s2.x
+                t.x >= s.x
             } else {
-                t2.x <= s2.x
+                t.x <= s.x
             };
             if forward {
                 let mid_x = (s2.x + t2.x) / 2.0;
@@ -204,9 +218,9 @@ fn step_points(geo: &EdgeGeometry, stub: f64) -> Vec<Point> {
         // Opposite vertical sides: mirror of the above.
         (Side::Bottom, Side::Top) | (Side::Top, Side::Bottom) => {
             let forward = if ss == Side::Bottom {
-                t2.y >= s2.y
+                t.y >= s.y
             } else {
-                t2.y <= s2.y
+                t.y <= s.y
             };
             if forward {
                 let mid_y = (s2.y + t2.y) / 2.0;
@@ -546,6 +560,51 @@ mod tests {
         assert!(p.d.starts_with("M0,0"));
         assert!(p.d.ends_with("L200,100"));
         assert!(p.d.contains('Q'), "expected rounded corners: {}", p.d);
+    }
+
+    #[test]
+    fn smooth_step_facing_handles_stay_between_endpoints() {
+        for side in [Side::Right, Side::Left, Side::Bottom, Side::Top] {
+            let normal = side.normal();
+            let lateral = Point::new(-normal.y, normal.x);
+            // The renderer has already trimmed anchors to the handle rims.
+            // Sweep the old two-stub threshold, including coincident rims.
+            for gap in [0.0, 0.5, 30.0, 39.99, 40.0, 40.01, 200.0] {
+                for offset in [-12.0, 0.0, 12.0] {
+                    let source = Point::new(100.0, 100.0);
+                    let target = source + normal * gap + lateral * offset;
+                    let geometry = EdgeGeometry::new(source, side, target, side.opposite());
+                    let source_corner = source - normal * 85.0 - Point::new(80.0, 80.0);
+                    let target_corner = target + normal * 85.0 - Point::new(80.0, 80.0);
+                    let with_rects = geometry.with_rects(
+                        Rect::new(source_corner.x, source_corner.y, 160.0, 160.0),
+                        Rect::new(target_corner.x, target_corner.y, 160.0, 160.0),
+                    );
+                    for geometry in [geometry, with_rects] {
+                        let path = smooth_step_path(&geometry, 8.0);
+                        let points = drawn_points(&path.d);
+                        assert!(points.first().unwrap().distance(source) < 0.01);
+                        assert!(points.last().unwrap().distance(target) < 0.01);
+                        assert_no_reversals(&step_points(&geometry, 20.0));
+                        // Bézier control points and the label must stay in the
+                        // endpoint rectangle, so the drawn curve cannot loop
+                        // above/below the nodes or overshoot either anchor.
+                        for point in points.iter().chain(std::iter::once(&path.label)) {
+                            assert!(
+                                point.x.is_finite()
+                                    && point.y.is_finite()
+                                    && point.x >= source.x.min(target.x) - 0.01
+                                    && point.x <= source.x.max(target.x) + 0.01
+                                    && point.y >= source.y.min(target.y) - 0.01
+                                    && point.y <= source.y.max(target.y) + 0.01,
+                                "{side:?}, gap={gap}, offset={offset}: {point:?} escapes {}",
+                                path.d,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
