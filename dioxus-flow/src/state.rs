@@ -3,6 +3,7 @@
 //! outside the flow.
 
 use std::collections::HashMap;
+use std::future::Future;
 
 use dioxus::prelude::*;
 
@@ -192,6 +193,11 @@ pub fn use_overlay_inset(side: Side, thickness: f64) {
 }
 
 impl FlowCore {
+    /// Run work for this canvas and cancel it when the canvas unmounts.
+    pub(crate) fn spawn(&self, future: impl Future<Output = ()> + 'static) -> dioxus::core::Task {
+        dioxus::core::Runtime::current().in_scope(self.viewport.origin_scope(), || spawn(future))
+    }
+
     /// Queue a handle registration (`Some(geom)`) or removal (`None`) for a
     /// batched write into the `handles` registry at the end of the frame.
     pub(crate) fn queue_handle_write(&self, key: HandleKey, geom: Option<HandleGeom>) {
@@ -202,40 +208,27 @@ impl FlowCore {
         }
         queued.set(true);
         let core = *self;
-        // Detached from the enqueuing handle's scope so its unmount can't
-        // strand `handle_flush_queued`; the flow itself may also unmount
-        // before this runs, so every access is fallible.
-        dioxus::core::spawn_forever(async move {
+        // Owned by the canvas, so removing the enqueuing handle cannot
+        // cancel the flush, and unmounting the canvas cancels it safely.
+        self.spawn(async move {
             crate::anim::sleep_ms(0).await;
-            let mut queued_signal = core.handle_flush_queued;
-            let Ok(mut queued) = queued_signal.try_write() else {
-                return;
-            };
-            *queued = false;
-            drop(queued);
-            let mut pending_signal = core.pending_handles;
-            let Ok(mut pending_ref) = pending_signal.try_write() else {
-                return;
-            };
-            let pending = std::mem::take(&mut *pending_ref);
-            drop(pending_ref);
+            core.handle_flush_queued.clone().set(false);
+            let pending = std::mem::take(&mut *core.pending_handles.clone().write());
             if pending.is_empty() {
                 return;
             }
             let mut handles = core.handles;
-            let changed = match handles.try_peek() {
-                Ok(current) => pending.iter().any(|(key, geom)| match geom {
+            let changed = {
+                let current = handles.peek();
+                pending.iter().any(|(key, geom)| match geom {
                     Some(geom) => current.get(key) != Some(geom),
                     None => current.contains_key(key),
-                }),
-                Err(_) => return,
+                })
             };
             if !changed {
                 return;
             }
-            let Ok(mut current) = handles.try_write() else {
-                return;
-            };
+            let mut current = handles.write();
             for (key, geom) in pending {
                 match geom {
                     Some(geom) => {
@@ -542,6 +535,14 @@ impl<T: Clone + PartialEq + 'static> FlowHandle<T> {
         *self.inner.peek()
     }
 
+    fn with_api<R>(&self, action: impl FnOnce(FlowApi<T>) -> R) -> Option<R> {
+        let api = self.api()?;
+        Some(
+            dioxus::core::Runtime::current()
+                .in_scope(api.core.viewport.origin_scope(), || action(api)),
+        )
+    }
+
     /// The flow's shared core, once mounted.
     pub fn core(&self) -> Option<FlowCore> {
         self.api().map(|api| api.core)
@@ -549,55 +550,50 @@ impl<T: Clone + PartialEq + 'static> FlowHandle<T> {
 
     /// Current viewport (non-reactive read).
     pub fn viewport(&self) -> Option<Viewport> {
-        self.api().map(|api| *api.core.viewport.peek())
+        self.with_api(|api| *api.core.viewport.peek())
     }
 
     pub fn set_viewport(&self, viewport: Viewport, duration_ms: u64) {
-        if let Some(api) = self.api() {
-            api.core.set_viewport(viewport, duration_ms);
-        }
+        self.with_api(|api| api.core.set_viewport(viewport, duration_ms));
     }
 
     pub fn fit_view(&self, duration_ms: u64) {
-        if let Some(api) = self.api() {
-            api.core.fit_view(duration_ms);
-        }
+        self.with_api(|api| api.core.fit_view(duration_ms));
     }
 
     pub fn zoom_in(&self, duration_ms: u64) {
-        if let Some(api) = self.api() {
-            api.core.zoom_in(duration_ms);
-        }
+        self.with_api(|api| api.core.zoom_in(duration_ms));
     }
 
     pub fn zoom_out(&self, duration_ms: u64) {
-        if let Some(api) = self.api() {
-            api.core.zoom_out(duration_ms);
-        }
+        self.with_api(|api| api.core.zoom_out(duration_ms));
     }
 
     /// Convert client (page) coordinates to flow coordinates, e.g. for
     /// placing a node at a click position.
     pub fn client_to_flow(&self, client: Point) -> Option<Point> {
-        self.api().map(|api| api.core.client_to_flow(client))
+        self.with_api(|api| api.core.client_to_flow(client))
     }
 
     /// Delete the selected nodes (with their edges) and selected edges — the
     /// same cascade the Delete key performs by default. Call this from an
     /// `on_delete` handler after confirming or snapshotting for undo.
     pub fn delete_selected(&self) {
-        if let Some(api) = self.api() {
-            crate::flow::delete_selected(api.nodes, api.core.edges);
-        }
+        self.with_api(|api| crate::flow::delete_selected(api.nodes, api.core.edges));
     }
 
     /// Re-layout the graph with animated node movement, then fit it into
     /// view. Handle sides follow the layout direction when
     /// `opts.update_handle_sides` is set.
     pub fn auto_layout(&self, opts: &LayoutOptions) {
-        let Some(api) = self.api() else { return };
-        let mut nodes = api.nodes;
-        let core = api.core;
+        self.with_api(|api| api.auto_layout(opts));
+    }
+}
+
+impl<T: Clone + PartialEq + 'static> FlowApi<T> {
+    fn auto_layout(&self, opts: &LayoutOptions) {
+        let mut nodes = self.nodes;
+        let core = self.core;
 
         let layout_nodes: Vec<LayoutNode> = nodes
             .peek()

@@ -225,30 +225,17 @@ fn store_measured<T: Clone + PartialEq + 'static>(
         return;
     }
     queued.set(true);
-    // Outlives the node that scheduled it, so a mid-flight deletion can't
-    // strand `size_flush_queued`; the flow itself may also unmount before
-    // this runs, so every access is fallible.
-    dioxus::core::spawn_forever(async move {
+    // Owned by the canvas, so removing the enqueuing node cannot cancel
+    // the flush, and unmounting the canvas cancels it safely.
+    core.spawn(async move {
         crate::anim::sleep_ms(0).await;
-        let mut queued_signal = core.size_flush_queued;
-        let Ok(mut queued) = queued_signal.try_write() else {
-            return;
-        };
-        *queued = false;
-        drop(queued);
-        let mut pending_signal = core.pending_sizes;
-        let Ok(mut pending) = pending_signal.try_write() else {
-            return;
-        };
-        let sizes = std::mem::take(&mut *pending);
-        drop(pending);
+        core.size_flush_queued.clone().set(false);
+        let sizes = std::mem::take(&mut *core.pending_sizes.clone().write());
         if sizes.is_empty() {
             return;
         }
         let map: std::collections::HashMap<Id, Size> = sizes.into_iter().collect();
-        let Ok(mut nodes) = nodes.try_write() else {
-            return;
-        };
+        let mut nodes = nodes.write();
         for node in nodes.iter_mut() {
             if let Some(size) = map.get(&node.id) {
                 node.measured = Some(*size);
@@ -480,3 +467,6 @@ pub fn DefaultNodeView<T: Clone + PartialEq + 'static>(ctx: NodeViewCtx<T>) -> E
         }
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;

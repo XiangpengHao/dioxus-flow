@@ -56,6 +56,105 @@ fn wheel_pixels(delta: WheelDelta, page: f64) -> Point {
 /// is also what browsers report for a trackpad pinch).
 const PINCH_ZOOM_SENSITIVITY: f64 = 0.0025;
 
+/// Properties for [`Canvas`].
+#[derive(Clone, PartialEq, Props)]
+pub struct CanvasProps {
+    #[props(default = 0.25)]
+    pub min_zoom: f64,
+    #[props(default = 4.0)]
+    pub max_zoom: f64,
+    /// Pan the canvas by dragging empty space.
+    #[props(default = true)]
+    pub pan_on_drag: bool,
+    /// Zoom with the mouse wheel / trackpad. Only consulted when
+    /// `pan_on_scroll` is off.
+    #[props(default = true)]
+    pub zoom_on_scroll: bool,
+    /// Scrolling pans instead of zooming (shift swaps the axis, ctrl/meta —
+    /// a trackpad pinch included — zooms about the pointer). On by default, so
+    /// a two-finger trackpad drag pans. Takes precedence over
+    /// `zoom_on_scroll`; set it to `false` for wheel-zoom.
+    #[props(default = true)]
+    pub pan_on_scroll: bool,
+    /// Master switch for node dragging (read by [`Flow`]'s node layer).
+    #[props(default = true)]
+    pub nodes_draggable: bool,
+    /// How far (screen px) a press on a node must travel before it moves the
+    /// node, so a sloppy click never nudges one.
+    #[props(default = 0.0)]
+    pub drag_threshold: f64,
+    /// Snap radius (screen px) for completing a connection near a handle.
+    #[props(default = 28.0)]
+    pub connection_radius: f64,
+    #[props(default = 0.12)]
+    pub fit_view_padding: f64,
+    /// `id` attribute for the root element, so applications can find, focus,
+    /// measure, or capture pointers to the canvas by id.
+    pub id: Option<String>,
+    /// Accessible name for the canvas.
+    #[props(default = "Node graph".to_string())]
+    pub aria_label: String,
+    /// Extra classes for the root element.
+    pub class: Option<String>,
+    /// A primary press reaching the pane, before the pane decides to pan:
+    /// the hook for application-level pane gestures (marquee selection,
+    /// pulling a connection from a node border…). A handler that starts one
+    /// claims the pointer with [`FlowCore::claim_pointer`]; the pane then
+    /// leaves this press alone.
+    pub on_pane_press: Option<Callback<Event<PointerData>>>,
+    /// The caller's edges, when it has any (the [`Flow`] layers and the
+    /// default connect behavior read and write these through the core).
+    pub edges: Option<Signal<Vec<Edge>>>,
+    /// Node geometry snapshot, when the caller renders nodes ([`Flow`] passes
+    /// its memo; standalone canvases leave it empty).
+    pub geoms: Option<Memo<Vec<NodeGeom>>>,
+    /// Type-erased "deselect all nodes" for pane clicks and edge selection,
+    /// provided by [`Flow`] which knows the node type.
+    pub deselect_nodes: Option<Callback<()>>,
+    /// Called when the user completes a connection between two handles. When
+    /// absent, the edge is added to `edges` automatically.
+    pub on_connect: Option<EventHandler<Connection>>,
+    /// A connection drag has left a handle (started, not completed).
+    pub on_connect_start: Option<EventHandler<HandleKey>>,
+    /// A connection drag ended — wherever it ended. `connection` is `None`
+    /// when the release was over nothing, and the point says where: the hook
+    /// for "drop on empty canvas to create the node there".
+    pub on_connect_end: Option<EventHandler<ConnectEnd>>,
+    /// The application's say over which connections may complete. A target
+    /// that fails is never offered as a snap and never completes.
+    pub is_valid_connection: Option<Callback<Connection, bool>>,
+    /// A node drag actually began (the press travelled past
+    /// `drag_threshold`), with the ids being dragged: the moment to snapshot
+    /// for undo.
+    pub on_node_drag_start: Option<EventHandler<Vec<Id>>>,
+    /// A node drag ended, with the ids that were dragged. Positions are
+    /// already final in the node list: the moment to snap, settle, persist.
+    pub on_node_drag_stop: Option<EventHandler<Vec<Id>>>,
+    /// Click on empty canvas; the point is in flow coordinates. Fires only
+    /// when the press neither travelled nor was claimed by content.
+    pub on_pane_click: Option<EventHandler<Point>>,
+    /// Double-click on the canvas; the point is in flow coordinates. The
+    /// pane cannot tell content from paper here — an application that must
+    /// can hit-test the client point itself before acting.
+    pub on_pane_double_click: Option<EventHandler<Point>>,
+    /// Keyboard events reaching the canvas root, after the canvas's own
+    /// Escape handling. [`Flow`] wires Delete/Backspace through this.
+    pub on_canvas_key_down: Option<Callback<Event<KeyboardData>>>,
+    /// Pointer moves while a node drag is in flight, in flow coordinates.
+    /// [`Flow`] applies the drag to its typed node list through this.
+    pub on_drag_move: Option<Callback<Point>>,
+    /// Content drawn inside the viewport transform, in flow coordinates.
+    pub world: Option<Element>,
+    /// Overlays drawn over the canvas in screen coordinates ([`Background`],
+    /// [`Controls`], [`MiniMap`], or your own — they can call [`use_flow`]).
+    ///
+    /// [`Background`]: crate::Background
+    /// [`Controls`]: crate::Controls
+    /// [`MiniMap`]: crate::MiniMap
+    /// [`use_flow`]: crate::use_flow
+    pub children: Element,
+}
+
 /// The pannable/zoomable surface every flow is drawn on.
 ///
 /// Owns the [`FlowCore`] context, the container geometry, and the pane
@@ -69,488 +168,455 @@ const PINCH_ZOOM_SENSITIVITY: f64 = 0.0025;
 /// An application-level gesture that starts on content inside the canvas can
 /// take the pointer away from the pane with [`FlowCore::claim_pointer`]; the
 /// pane then neither pans nor reports a pane click for that press.
-#[allow(clippy::too_many_arguments)]
-#[component]
-pub fn Canvas(
-    #[props(default = 0.25)] min_zoom: f64,
-    #[props(default = 4.0)] max_zoom: f64,
-    /// Pan the canvas by dragging empty space.
-    #[props(default = true)]
-    pan_on_drag: bool,
-    /// Zoom with the mouse wheel / trackpad. Only consulted when
-    /// `pan_on_scroll` is off.
-    #[props(default = true)]
-    zoom_on_scroll: bool,
-    /// Scrolling pans instead of zooming (shift swaps the axis, ctrl/meta —
-    /// a trackpad pinch included — zooms about the pointer). On by default, so
-    /// a two-finger trackpad drag pans. Takes precedence over
-    /// `zoom_on_scroll`; set it to `false` for wheel-zoom.
-    #[props(default = true)]
-    pan_on_scroll: bool,
-    /// Master switch for node dragging (read by [`Flow`]'s node layer).
-    #[props(default = true)]
-    nodes_draggable: bool,
-    /// How far (screen px) a press on a node must travel before it moves the
-    /// node, so a sloppy click never nudges one.
-    #[props(default = 0.0)]
-    drag_threshold: f64,
-    /// Snap radius (screen px) for completing a connection near a handle.
-    #[props(default = 28.0)]
-    connection_radius: f64,
-    #[props(default = 0.12)] fit_view_padding: f64,
-    /// `id` attribute for the root element, so applications can find, focus,
-    /// measure, or capture pointers to the canvas by id.
-    id: Option<String>,
-    /// Accessible name for the canvas.
-    #[props(default = "Node graph".to_string())]
-    aria_label: String,
-    /// Extra classes for the root element.
-    class: Option<String>,
-    /// A primary press reaching the pane, before the pane decides to pan:
-    /// the hook for application-level pane gestures (marquee selection,
-    /// pulling a connection from a node border…). A handler that starts one
-    /// claims the pointer with [`FlowCore::claim_pointer`]; the pane then
-    /// leaves this press alone.
-    on_pane_press: Option<Callback<Event<PointerData>>>,
-    /// The caller's edges, when it has any (the [`Flow`] layers and the
-    /// default connect behavior read and write these through the core).
-    edges: Option<Signal<Vec<Edge>>>,
-    /// Node geometry snapshot, when the caller renders nodes ([`Flow`] passes
-    /// its memo; standalone canvases leave it empty).
-    geoms: Option<Memo<Vec<NodeGeom>>>,
-    /// Type-erased "deselect all nodes" for pane clicks and edge selection,
-    /// provided by [`Flow`] which knows the node type.
-    deselect_nodes: Option<Callback<()>>,
-    /// Called when the user completes a connection between two handles. When
-    /// absent, the edge is added to `edges` automatically.
-    on_connect: Option<EventHandler<Connection>>,
-    /// A connection drag has left a handle (started, not completed).
-    on_connect_start: Option<EventHandler<HandleKey>>,
-    /// A connection drag ended — wherever it ended. `connection` is `None`
-    /// when the release was over nothing, and the point says where: the hook
-    /// for "drop on empty canvas to create the node there".
-    on_connect_end: Option<EventHandler<ConnectEnd>>,
-    /// The application's say over which connections may complete. A target
-    /// that fails is never offered as a snap and never completes.
-    is_valid_connection: Option<Callback<Connection, bool>>,
-    /// A node drag actually began (the press travelled past
-    /// `drag_threshold`), with the ids being dragged: the moment to snapshot
-    /// for undo.
-    on_node_drag_start: Option<EventHandler<Vec<Id>>>,
-    /// A node drag ended, with the ids that were dragged. Positions are
-    /// already final in the node list: the moment to snap, settle, persist.
-    on_node_drag_stop: Option<EventHandler<Vec<Id>>>,
-    /// Click on empty canvas; the point is in flow coordinates. Fires only
-    /// when the press neither travelled nor was claimed by content.
-    on_pane_click: Option<EventHandler<Point>>,
-    /// Double-click on the canvas; the point is in flow coordinates. The
-    /// pane cannot tell content from paper here — an application that must
-    /// can hit-test the client point itself before acting.
-    on_pane_double_click: Option<EventHandler<Point>>,
-    /// Keyboard events reaching the canvas root, after the canvas's own
-    /// Escape handling. [`Flow`] wires Delete/Backspace through this.
-    on_canvas_key_down: Option<Callback<Event<KeyboardData>>>,
-    /// Pointer moves while a node drag is in flight, in flow coordinates.
-    /// [`Flow`] applies the drag to its typed node list through this.
-    on_drag_move: Option<Callback<Point>>,
-    /// Content drawn inside the viewport transform, in flow coordinates.
-    world: Option<Element>,
-    /// Overlays drawn over the canvas in screen coordinates ([`Background`],
-    /// [`Controls`], [`MiniMap`], or your own — they can call [`use_flow`]).
-    ///
-    /// [`Background`]: crate::Background
-    /// [`Controls`]: crate::Controls
-    /// [`MiniMap`]: crate::MiniMap
-    /// [`use_flow`]: crate::use_flow
-    children: Element,
-) -> Element {
-    let viewport = use_signal(Viewport::default);
-    let container = use_signal(|| Rect::ZERO);
-    let interaction = use_signal(Interaction::default);
-    let connection = use_signal(|| None::<ConnectionState>);
-    let handles = use_signal(HashMap::new);
-    let mut config = use_signal(FlowConfig::default);
-    let drag = use_signal(DragState::default);
-    let epoch = use_signal(|| 0u64);
-    let pending_sizes = use_signal(Vec::new);
-    let size_flush_queued = use_signal(|| false);
-    let pending_handles = use_signal(Vec::new);
-    let handle_flush_queued = use_signal(|| false);
-    let snap_key = use_memo(move || {
-        connection
-            .read()
-            .as_ref()
-            .and_then(|c| c.snap.as_ref())
-            .map(|s| s.key.clone())
-    });
-    let connect_from = use_memo(move || connection.read().as_ref().map(|c| c.from.clone()));
-    let overlay_insets = use_signal(HashMap::new);
-    let own_edges = use_signal(Vec::new);
-    let edges = edges.unwrap_or(own_edges);
-    let empty_geoms = use_memo(Vec::new);
-    let geoms = geoms.unwrap_or(empty_geoms);
-    let deselect_nodes = deselect_nodes.unwrap_or_else(|| use_callback(move |_: ()| {}));
+#[allow(non_snake_case)]
+pub fn Canvas(props: CanvasProps) -> Element {
+    let core = props.use_core();
+    props.render(core)
+}
 
-    let core = use_hook(|| FlowCore {
-        iid: NEXT_IID.fetch_add(1, Ordering::Relaxed),
-        viewport,
-        container,
-        interaction,
-        connection,
-        handles,
-        edges,
-        geoms,
-        config,
-        drag,
-        epoch,
-        snap_key,
-        connect_from,
-        deselect_nodes,
-        overlay_insets,
-        pending_sizes,
-        size_flush_queued,
-        pending_handles,
-        handle_flush_queued,
-        on_connect_start,
-        valid_connection: is_valid_connection,
-    });
-    use_context_provider(|| core);
+impl CanvasProps {
+    // Both Canvas and Flow call these hooks in their own scope. Flow must own
+    // the state its effects and event handlers read, rather than borrow it
+    // from a child Canvas that can be dropped first.
+    fn use_core(&self) -> FlowCore {
+        let viewport = use_signal(Viewport::default);
+        let container = use_signal(|| Rect::ZERO);
+        let interaction = use_signal(Interaction::default);
+        let connection = use_signal(|| None::<ConnectionState>);
+        let handles = use_signal(HashMap::new);
+        let config = use_signal(FlowConfig::default);
+        let drag = use_signal(DragState::default);
+        let epoch = use_signal(|| 0u64);
+        let pending_sizes = use_signal(Vec::new);
+        let size_flush_queued = use_signal(|| false);
+        let pending_handles = use_signal(Vec::new);
+        let handle_flush_queued = use_signal(|| false);
+        let snap_key = use_memo(move || {
+            connection
+                .read()
+                .as_ref()
+                .and_then(|c| c.snap.as_ref())
+                .map(|s| s.key.clone())
+        });
+        let connect_from = use_memo(move || connection.read().as_ref().map(|c| c.from.clone()));
+        let overlay_insets = use_signal(HashMap::new);
+        let own_edges = use_signal(Vec::new);
+        let edges = self.edges.unwrap_or(own_edges);
+        let empty_geoms = use_memo(Vec::new);
+        let geoms = self.geoms.unwrap_or(empty_geoms);
+        let noop_deselect = use_callback(move |_: ()| {});
+        let deselect_nodes = self.deselect_nodes.unwrap_or(noop_deselect);
 
-    // Mirror config props into the shared config signal.
-    let cfg = FlowConfig {
-        min_zoom,
-        max_zoom,
-        pan_on_drag,
-        zoom_on_scroll,
-        pan_on_scroll,
-        nodes_draggable,
-        drag_threshold,
-        connection_radius,
-        fit_view_padding,
-    };
-    if *config.peek() != cfg {
-        config.set(cfg);
+        let core = use_hook(|| FlowCore {
+            iid: NEXT_IID.fetch_add(1, Ordering::Relaxed),
+            viewport,
+            container,
+            interaction,
+            connection,
+            handles,
+            edges,
+            geoms,
+            config,
+            drag,
+            epoch,
+            snap_key,
+            connect_from,
+            deselect_nodes,
+            overlay_insets,
+            pending_sizes,
+            size_flush_queued,
+            pending_handles,
+            handle_flush_queued,
+            on_connect_start: self.on_connect_start,
+            valid_connection: self.is_valid_connection,
+        });
+        use_context_provider(|| core);
+
+        core
     }
 
-    // Container geometry tracking.
-    let mounted: Signal<Option<Rc<MountedData>>> = use_signal(|| None);
-    let refresh_rect = use_callback(move |_: ()| {
-        let element = mounted.peek().clone();
-        let mut container = container;
-        if let Some(element) = element {
-            spawn(async move {
-                if let Ok(rect) = element.get_client_rect().await {
-                    let rect = Rect::new(rect.origin.x, rect.origin.y, rect.width(), rect.height());
-                    if *container.peek() != rect {
-                        container.set(rect);
+    fn render(self, core: FlowCore) -> Element {
+        let Self {
+            min_zoom,
+            max_zoom,
+            fit_view_padding,
+            pan_on_drag,
+            zoom_on_scroll,
+            pan_on_scroll,
+            nodes_draggable,
+            drag_threshold,
+            connection_radius,
+            id,
+            aria_label,
+            class,
+            on_pane_press,
+            on_connect,
+            on_connect_end,
+            on_node_drag_start,
+            on_node_drag_stop,
+            on_pane_click,
+            on_pane_double_click,
+            on_canvas_key_down,
+            on_drag_move,
+            world,
+            children,
+            ..
+        } = self;
+        let FlowCore {
+            viewport,
+            container,
+            interaction,
+            connection,
+            mut config,
+            drag,
+            edges,
+            deselect_nodes,
+            ..
+        } = core;
+
+        // Mirror config props into the shared config signal.
+        let cfg = FlowConfig {
+            min_zoom,
+            max_zoom,
+            pan_on_drag,
+            zoom_on_scroll,
+            pan_on_scroll,
+            nodes_draggable,
+            drag_threshold,
+            connection_radius,
+            fit_view_padding,
+        };
+        if *config.peek() != cfg {
+            config.set(cfg);
+        }
+
+        // Container geometry tracking.
+        let mounted: Signal<Option<Rc<MountedData>>> = use_signal(|| None);
+        let refresh_rect = use_callback(move |_: ()| {
+            let element = mounted.peek().clone();
+            let mut container = container;
+            if let Some(element) = element {
+                spawn(async move {
+                    if let Ok(rect) = element.get_client_rect().await {
+                        let rect =
+                            Rect::new(rect.origin.x, rect.origin.y, rect.width(), rect.height());
+                        if *container.peek() != rect {
+                            container.set(rect);
+                        }
                     }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
 
-    // ---- Pointer state machine ----------------------------------------
+        // ---- Pointer state machine ----------------------------------------
 
-    let end_gesture = use_callback(move |_: ()| {
-        let mut interaction = interaction;
-        let mut connection = connection;
-        if *interaction.peek() != Interaction::None {
-            interaction.set(Interaction::None);
-        }
-        if connection.peek().is_some() {
-            connection.set(None);
-        }
-        let mut drag = drag;
-        let mut state = drag.write();
-        state.pointer_id = None;
-        state.suppress_click = false;
-    });
+        let end_gesture = use_callback(move |_: ()| {
+            let mut interaction = interaction;
+            let mut connection = connection;
+            if *interaction.peek() != Interaction::None {
+                interaction.set(Interaction::None);
+            }
+            if connection.peek().is_some() {
+                connection.set(None);
+            }
+            let mut drag = drag;
+            let mut state = drag.write();
+            state.pointer_id = None;
+            state.suppress_click = false;
+        });
 
-    let on_pointer_down = move |evt: Event<PointerData>| {
-        refresh_rect.call(());
-        core.cancel_animations();
-        // A node, handle, edge or overlay may have claimed this pointer
-        // already (children's handlers run first while bubbling).
-        if *interaction.peek() != Interaction::None {
-            return;
-        }
-        if evt.trigger_button() != Some(MouseButton::Primary) {
-            return;
-        }
-        // Offer the press to the application first; it may claim the pointer
-        // for a gesture of its own, in which case the pane stays out of it.
-        if let Some(handler) = &on_pane_press {
-            handler.call(evt.clone());
+        let on_pointer_down = move |evt: Event<PointerData>| {
+            refresh_rect.call(());
+            core.cancel_animations();
+            // A node, handle, edge or overlay may have claimed this pointer
+            // already (children's handlers run first while bubbling).
             if *interaction.peek() != Interaction::None {
                 return;
             }
-        }
-        let client = client_point(evt.client_coordinates());
-        {
-            let mut drag = drag;
-            let mut state = drag.write();
-            state.pointer_id = Some(evt.pointer_id());
-            state.origin_client = client;
-            state.last_client = client;
-            state.moved = false;
-            state.suppress_click = false;
-            state.grabs.clear();
-        }
-        let mut interaction = interaction;
-        if pan_on_drag {
-            interaction.set(Interaction::Pan);
-        } else {
-            interaction.set(Interaction::PanePressed);
-        }
-    };
-
-    let on_pointer_move = move |evt: Event<PointerData>| {
-        let current = *interaction.peek();
-        if current == Interaction::None {
-            return;
-        }
-        // A gesture belongs to the pointer that started it: a second finger
-        // must not steer the first one's pan.
-        if drag
-            .peek()
-            .pointer_id
-            .is_some_and(|id| id != evt.pointer_id())
-        {
-            return;
-        }
-        // Self-heal: if the pointer was released outside the container we
-        // never saw the pointerup.
-        if evt.held_buttons().is_empty() {
-            end_gesture.call(());
-            return;
-        }
-        let client = client_point(evt.client_coordinates());
-        match current {
-            Interaction::Pan => {
-                let delta = {
-                    let mut drag = drag;
-                    let mut state = drag.write();
-                    let delta = client - state.last_client;
-                    state.last_client = client;
-                    state.moved = true;
-                    delta
-                };
-                let mut viewport = viewport;
-                let vp = *viewport.peek();
-                viewport.set(vp.panned(delta));
+            if evt.trigger_button() != Some(MouseButton::Primary) {
+                return;
             }
-            Interaction::DragNode => {
-                // The press has to travel before it moves anything, so a
-                // sloppy click never nudges a node. Crossing the threshold is
-                // the moment the drag really starts — the snapshot-for-undo
-                // moment — so that is when `on_node_drag_start` fires.
-                let began = {
-                    let mut drag = drag;
-                    let mut state = drag.write();
-                    state.last_client = client;
-                    let travelled = state.origin_client.distance(client);
-                    let passed = state.moved || travelled >= config.peek().drag_threshold;
-                    let began = passed && !state.moved;
-                    if passed {
+            // Offer the press to the application first; it may claim the pointer
+            // for a gesture of its own, in which case the pane stays out of it.
+            if let Some(handler) = &on_pane_press {
+                handler.call(evt.clone());
+                if *interaction.peek() != Interaction::None {
+                    return;
+                }
+            }
+            let client = client_point(evt.client_coordinates());
+            {
+                let mut drag = drag;
+                let mut state = drag.write();
+                state.pointer_id = Some(evt.pointer_id());
+                state.origin_client = client;
+                state.last_client = client;
+                state.moved = false;
+                state.suppress_click = false;
+                state.grabs.clear();
+            }
+            let mut interaction = interaction;
+            if pan_on_drag {
+                interaction.set(Interaction::Pan);
+            } else {
+                interaction.set(Interaction::PanePressed);
+            }
+        };
+
+        let on_pointer_move = move |evt: Event<PointerData>| {
+            let current = *interaction.peek();
+            if current == Interaction::None {
+                return;
+            }
+            // A gesture belongs to the pointer that started it: a second finger
+            // must not steer the first one's pan.
+            if drag
+                .peek()
+                .pointer_id
+                .is_some_and(|id| id != evt.pointer_id())
+            {
+                return;
+            }
+            // Self-heal: if the pointer was released outside the container we
+            // never saw the pointerup.
+            if evt.held_buttons().is_empty() {
+                end_gesture.call(());
+                return;
+            }
+            let client = client_point(evt.client_coordinates());
+            match current {
+                Interaction::Pan => {
+                    let delta = {
+                        let mut drag = drag;
+                        let mut state = drag.write();
+                        let delta = client - state.last_client;
+                        state.last_client = client;
                         state.moved = true;
+                        delta
+                    };
+                    let mut viewport = viewport;
+                    let vp = *viewport.peek();
+                    viewport.set(vp.panned(delta));
+                }
+                Interaction::DragNode => {
+                    // The press has to travel before it moves anything, so a
+                    // sloppy click never nudges a node. Crossing the threshold is
+                    // the moment the drag really starts — the snapshot-for-undo
+                    // moment — so that is when `on_node_drag_start` fires.
+                    let began = {
+                        let mut drag = drag;
+                        let mut state = drag.write();
+                        state.last_client = client;
+                        let travelled = state.origin_client.distance(client);
+                        let passed = state.moved || travelled >= config.peek().drag_threshold;
+                        let began = passed && !state.moved;
+                        if passed {
+                            state.moved = true;
+                        }
+                        if !passed {
+                            return;
+                        }
+                        began
+                    };
+                    if began {
+                        if let Some(handler) = &on_node_drag_start {
+                            let ids: Vec<Id> =
+                                drag.peek().grabs.iter().map(|(id, _)| id.clone()).collect();
+                            handler.call(ids);
+                        }
                     }
-                    if !passed {
-                        return;
+                    let flow = core.client_to_flow(client);
+                    if let Some(handler) = &on_drag_move {
+                        handler.call(flow);
                     }
-                    began
-                };
-                if began {
-                    if let Some(handler) = &on_node_drag_start {
+                }
+                Interaction::Connect => {
+                    let flow = core.client_to_flow(client);
+                    let mut connection = connection;
+                    let from = connection.peek().as_ref().map(|c| c.from.clone());
+                    if let Some(from) = from {
+                        let snap = core.find_snap(&from, flow);
+                        connection.set(Some(ConnectionState {
+                            from,
+                            cursor: flow,
+                            snap,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        let on_pointer_up = move |evt: Event<PointerData>| {
+            if drag
+                .peek()
+                .pointer_id
+                .is_some_and(|id| id != evt.pointer_id())
+            {
+                return;
+            }
+            let current = *interaction.peek();
+            match current {
+                // A click on empty canvas (no pan movement happened).
+                Interaction::Pan | Interaction::PanePressed => {
+                    let state = drag.peek().clone();
+                    let is_click = (current == Interaction::PanePressed || !state.moved)
+                        && !state.suppress_click;
+                    if is_click {
+                        let client = client_point(evt.client_coordinates());
+                        let flow = core.client_to_flow(client);
+                        if !evt.modifiers().shift() {
+                            deselect_nodes.call(());
+                            deselect_edges(edges);
+                        }
+                        if let Some(handler) = &on_pane_click {
+                            handler.call(flow);
+                        }
+                    }
+                }
+                Interaction::Connect => {
+                    let done = connection.peek().clone();
+                    if let Some(done) = done {
+                        let completed = done
+                            .snap
+                            .as_ref()
+                            .map(|snap| orient_connection(&done.from, &snap.key));
+                        if let Some(conn) = completed.clone() {
+                            match &on_connect {
+                                Some(handler) => handler.call(conn),
+                                None => add_edge_for_connection(edges, conn),
+                            }
+                        }
+                        // However it ended: the release point plus what (if
+                        // anything) completed. A `None` connection with a point is
+                        // the drop-on-empty-canvas hook.
+                        if let Some(handler) = &on_connect_end {
+                            let client = client_point(evt.client_coordinates());
+                            handler.call(ConnectEnd {
+                                point: core.client_to_flow(client),
+                                connection: completed,
+                            });
+                        }
+                    }
+                }
+                Interaction::DragNode if drag.peek().moved => {
+                    if let Some(handler) = &on_node_drag_stop {
                         let ids: Vec<Id> =
                             drag.peek().grabs.iter().map(|(id, _)| id.clone()).collect();
                         handler.call(ids);
                     }
                 }
-                let flow = core.client_to_flow(client);
-                if let Some(handler) = &on_drag_move {
-                    handler.call(flow);
-                }
+                _ => {}
             }
-            Interaction::Connect => {
-                let flow = core.client_to_flow(client);
-                let mut connection = connection;
-                let from = connection.peek().as_ref().map(|c| c.from.clone());
-                if let Some(from) = from {
-                    let snap = core.find_snap(&from, flow);
-                    connection.set(Some(ConnectionState {
-                        from,
-                        cursor: flow,
-                        snap,
-                    }));
-                }
-            }
-            _ => {}
-        }
-    };
+            end_gesture.call(());
+        };
 
-    let on_pointer_up = move |evt: Event<PointerData>| {
-        if drag
-            .peek()
-            .pointer_id
-            .is_some_and(|id| id != evt.pointer_id())
-        {
-            return;
-        }
-        let current = *interaction.peek();
-        match current {
-            // A click on empty canvas (no pan movement happened).
-            Interaction::Pan | Interaction::PanePressed => {
-                let state = drag.peek().clone();
-                let is_click =
-                    (current == Interaction::PanePressed || !state.moved) && !state.suppress_click;
-                if is_click {
-                    let client = client_point(evt.client_coordinates());
-                    let flow = core.client_to_flow(client);
-                    if !evt.modifiers().shift() {
-                        deselect_nodes.call(());
-                        deselect_edges(edges);
-                    }
-                    if let Some(handler) = &on_pane_click {
-                        handler.call(flow);
-                    }
-                }
-            }
-            Interaction::Connect => {
-                let done = connection.peek().clone();
-                if let Some(done) = done {
-                    let completed = done
-                        .snap
-                        .as_ref()
-                        .map(|snap| orient_connection(&done.from, &snap.key));
-                    if let Some(conn) = completed.clone() {
-                        match &on_connect {
-                            Some(handler) => handler.call(conn),
-                            None => add_edge_for_connection(edges, conn),
-                        }
-                    }
-                    // However it ended: the release point plus what (if
-                    // anything) completed. A `None` connection with a point is
-                    // the drop-on-empty-canvas hook.
-                    if let Some(handler) = &on_connect_end {
-                        let client = client_point(evt.client_coordinates());
-                        handler.call(ConnectEnd {
-                            point: core.client_to_flow(client),
-                            connection: completed,
-                        });
-                    }
-                }
-            }
-            Interaction::DragNode if drag.peek().moved => {
-                if let Some(handler) = &on_node_drag_stop {
-                    let ids: Vec<Id> = drag.peek().grabs.iter().map(|(id, _)| id.clone()).collect();
-                    handler.call(ids);
-                }
-            }
-            _ => {}
-        }
-        end_gesture.call(());
-    };
-
-    let on_wheel = move |evt: Event<WheelData>| {
-        let config = *config.peek();
-        if !config.pan_on_scroll && !config.zoom_on_scroll {
-            return;
-        }
-        evt.prevent_default();
-        core.cancel_animations();
-        let client = client_point(evt.client_coordinates());
-        let page = container.peek().height;
-        let delta = wheel_pixels(evt.delta(), page);
-        let modifiers = evt.modifiers();
-        // A pinch (or ctrl/meta scroll) zooms about the pointer in either
-        // scroll mode.
-        if config.pan_on_scroll {
-            if modifiers.ctrl() || modifiers.meta() {
-                if delta.y != 0.0 {
-                    let factor = (-delta.y * PINCH_ZOOM_SENSITIVITY).exp();
-                    core.zoom_by(factor, Some(client), 0);
-                }
+        let on_wheel = move |evt: Event<WheelData>| {
+            let config = *config.peek();
+            if !config.pan_on_scroll && !config.zoom_on_scroll {
                 return;
             }
-            let mut viewport = viewport;
-            let vp = *viewport.peek();
-            // Shift turns a vertical wheel into horizontal travel, as
-            // everywhere else.
-            let by = if modifiers.shift() && delta.x == 0.0 {
-                Point::new(-delta.y, 0.0)
-            } else {
-                Point::new(-delta.x, -delta.y)
-            };
-            viewport.set(vp.panned(by));
-            return;
-        }
-        if delta.y == 0.0 {
-            return;
-        }
-        let factor = (-delta.y * 0.0022).exp().clamp(0.5, 2.0);
-        core.zoom_by(factor, Some(client), 0);
-    };
-
-    let on_key_down = move |evt: Event<KeyboardData>| {
-        if evt.key() == Key::Escape {
-            end_gesture.call(());
-        }
-        if let Some(handler) = &on_canvas_key_down {
-            handler.call(evt);
-        }
-    };
-
-    // Reading `interaction` here keeps cursor feedback classes fresh; it only
-    // changes on gesture start/end, never per pointer-move frame.
-    let gesture = *interaction.read();
-    let root_class = format!(
-        "dioxus-flow{}{}",
-        match gesture {
-            Interaction::Pan => " df-panning",
-            Interaction::Connect => " df-connecting",
-            _ => "",
-        },
-        class
-            .as_deref()
-            .map(|c| format!(" {c}"))
-            .unwrap_or_default()
-    );
-
-    rsx! {
-        document::Style { {STYLE} }
-        div {
-            id,
-            class: root_class,
-            tabindex: "0",
-            role: "application",
-            aria_label,
-            onmounted: move |evt| {
-                let mut mounted = mounted;
-                mounted.set(Some(evt.data()));
-                refresh_rect.call(());
-            },
-            onresize: move |_| refresh_rect.call(()),
-            onpointerdown: on_pointer_down,
-            onpointermove: on_pointer_move,
-            onpointerup: on_pointer_up,
-            onpointercancel: move |evt: Event<PointerData>| {
-                let owner = drag.peek().pointer_id;
-                if owner.is_none() || owner == Some(evt.pointer_id()) {
-                    end_gesture.call(());
+            evt.prevent_default();
+            core.cancel_animations();
+            let client = client_point(evt.client_coordinates());
+            let page = container.peek().height;
+            let delta = wheel_pixels(evt.delta(), page);
+            let modifiers = evt.modifiers();
+            // A pinch (or ctrl/meta scroll) zooms about the pointer in either
+            // scroll mode.
+            if config.pan_on_scroll {
+                if modifiers.ctrl() || modifiers.meta() {
+                    if delta.y != 0.0 {
+                        let factor = (-delta.y * PINCH_ZOOM_SENSITIVITY).exp();
+                        core.zoom_by(factor, Some(client), 0);
+                    }
+                    return;
                 }
+                let mut viewport = viewport;
+                let vp = *viewport.peek();
+                // Shift turns a vertical wheel into horizontal travel, as
+                // everywhere else.
+                let by = if modifiers.shift() && delta.x == 0.0 {
+                    Point::new(-delta.y, 0.0)
+                } else {
+                    Point::new(-delta.x, -delta.y)
+                };
+                viewport.set(vp.panned(by));
+                return;
+            }
+            if delta.y == 0.0 {
+                return;
+            }
+            let factor = (-delta.y * 0.0022).exp().clamp(0.5, 2.0);
+            core.zoom_by(factor, Some(client), 0);
+        };
+
+        let on_key_down = move |evt: Event<KeyboardData>| {
+            if evt.key() == Key::Escape {
+                end_gesture.call(());
+            }
+            if let Some(handler) = &on_canvas_key_down {
+                handler.call(evt);
+            }
+        };
+
+        // Reading `interaction` here keeps cursor feedback classes fresh; it only
+        // changes on gesture start/end, never per pointer-move frame.
+        let gesture = *interaction.read();
+        let root_class = format!(
+            "dioxus-flow{}{}",
+            match gesture {
+                Interaction::Pan => " df-panning",
+                Interaction::Connect => " df-connecting",
+                _ => "",
             },
-            onwheel: on_wheel,
-            ondoubleclick: move |evt: Event<MouseData>| {
-                if let Some(handler) = &on_pane_double_click {
-                    let client = client_point(evt.client_coordinates());
-                    handler.call(core.client_to_flow(client));
-                }
-            },
-            onkeydown: on_key_down,
-            ViewportPane { {world} }
-            {children}
+            class
+                .as_deref()
+                .map(|c| format!(" {c}"))
+                .unwrap_or_default()
+        );
+
+        rsx! {
+            FlowStyles {}
+            div {
+                id,
+                class: root_class,
+                tabindex: "0",
+                role: "application",
+                aria_label,
+                onmounted: move |evt| {
+                    let mut mounted = mounted;
+                    mounted.set(Some(evt.data()));
+                    refresh_rect.call(());
+                },
+                onresize: move |_| refresh_rect.call(()),
+                onpointerdown: on_pointer_down,
+                onpointermove: on_pointer_move,
+                onpointerup: on_pointer_up,
+                onpointercancel: move |evt: Event<PointerData>| {
+                    let owner = drag.peek().pointer_id;
+                    if owner.is_none() || owner == Some(evt.pointer_id()) {
+                        end_gesture.call(());
+                    }
+                },
+                onwheel: on_wheel,
+                ondoubleclick: move |evt: Event<MouseData>| {
+                    if let Some(handler) = &on_pane_double_click {
+                        let client = client_point(evt.client_coordinates());
+                        handler.call(core.client_to_flow(client));
+                    }
+                },
+                onkeydown: on_key_down,
+                ViewportPane { {world} }
+                {children}
+            }
         }
     }
+}
+
+#[component]
+fn FlowStyles() -> Element {
+    rsx! { document::Style { "{STYLE}" } }
 }
 
 /// An interactive node-graph canvas, in the spirit of react-flow.
@@ -687,18 +753,66 @@ pub fn Flow<T: Clone + PartialEq + 'static>(
         }
     });
 
-    // Wired to the canvas once it mounts (the core is created inside it).
-    let attach_core: Signal<Option<FlowCore>> = use_signal(|| None);
+    let mut canvas = CanvasProps::builder()
+        .min_zoom(min_zoom)
+        .max_zoom(max_zoom)
+        .pan_on_drag(pan_on_drag)
+        .zoom_on_scroll(zoom_on_scroll)
+        .pan_on_scroll(pan_on_scroll)
+        .nodes_draggable(nodes_draggable)
+        .drag_threshold(drag_threshold)
+        .connection_radius(connection_radius)
+        .fit_view_padding(fit_view_padding)
+        .id(id)
+        .class(class)
+        .edges(edges)
+        .geoms(geoms)
+        .deselect_nodes(deselect_nodes)
+        .on_connect(on_connect)
+        .on_connect_start(on_connect_start)
+        .on_connect_end(on_connect_end)
+        .is_valid_connection(is_valid_connection)
+        .on_node_drag_start(on_node_drag_start)
+        .on_node_drag_stop(on_node_drag_stop)
+        .on_pane_click(on_pane_click)
+        .on_pane_double_click(on_pane_double_click)
+        .world(rsx! {
+            match anchor {
+                AnchorMode::Handles => rsx! {
+                    EdgesLayer { edge_view, on_edge_click }
+                    NodesLayer { nodes, node_view, on_node_click }
+                },
+                AnchorMode::Seats => rsx! {
+                    SeatGraphLayers {
+                        nodes,
+                        node_view,
+                        on_node_click,
+                        edge_view,
+                        on_edge_click,
+                    }
+                },
+            }
+            ConnectionLine {}
+        })
+        .children(children)
+        .build();
+    let core = canvas.inner.use_core();
 
     // Attach the programmatic handle, if provided.
     use_effect(move || {
-        let Some(core) = *attach_core.read() else {
-            return;
-        };
         if let Some(handle) = handle {
             let mut inner = handle.inner;
             if inner.peek().is_none() {
                 inner.set(Some(FlowApi { core, nodes }));
+            }
+        }
+    });
+
+    use_drop(move || {
+        if let Some(handle) = handle {
+            let mut inner = handle.inner;
+            if inner.peek().is_some_and(|api| api.core == core) {
+                inner.set(None);
             }
         }
     });
@@ -724,16 +838,11 @@ pub fn Flow<T: Clone + PartialEq + 'static>(
     let mut fitted: Signal<Option<(Rect, Rect)>> = use_signal(|| None);
     let mut touched = use_signal(|| false);
     use_effect(move || {
-        if let Some(core) = *attach_core.read() {
-            if *core.interaction.read() != Interaction::None {
-                touched.set(true);
-            }
+        if *core.interaction.read() != Interaction::None {
+            touched.set(true);
         }
     });
     use_effect(move || {
-        let Some(core) = *attach_core.read() else {
-            return;
-        };
         if !fit_view || *touched.peek() {
             return;
         }
@@ -769,9 +878,6 @@ pub fn Flow<T: Clone + PartialEq + 'static>(
     });
 
     let on_drag_move = use_callback(move |flow: Point| {
-        let Some(core) = *attach_core.peek() else {
-            return;
-        };
         let grabs = core.drag.peek().grabs.clone();
         let mut nodes = nodes;
         nodes.with_mut(|nodes| {
@@ -785,9 +891,6 @@ pub fn Flow<T: Clone + PartialEq + 'static>(
 
     let on_canvas_key_down = use_callback(move |evt: Event<KeyboardData>| match evt.key() {
         Key::Delete | Key::Backspace if delete_key => {
-            let Some(core) = *attach_core.peek() else {
-                return;
-            };
             let request = delete_request(nodes, core.edges);
             if request.nodes.is_empty() && request.edges.is_empty() {
                 return;
@@ -800,54 +903,9 @@ pub fn Flow<T: Clone + PartialEq + 'static>(
         _ => {}
     });
 
-    rsx! {
-        Canvas {
-            min_zoom,
-            max_zoom,
-            pan_on_drag,
-            zoom_on_scroll,
-            pan_on_scroll,
-            nodes_draggable,
-            drag_threshold,
-            connection_radius,
-            fit_view_padding,
-            id,
-            class,
-            edges,
-            geoms,
-            deselect_nodes,
-            on_connect,
-            on_connect_start,
-            on_connect_end,
-            is_valid_connection,
-            on_node_drag_start,
-            on_node_drag_stop,
-            on_pane_click,
-            on_pane_double_click,
-            on_canvas_key_down,
-            on_drag_move,
-            world: rsx! {
-                CoreProbe { attach_core }
-                match anchor {
-                    AnchorMode::Handles => rsx! {
-                        EdgesLayer { edge_view, on_edge_click }
-                        NodesLayer { nodes, node_view, on_node_click }
-                    },
-                    AnchorMode::Seats => rsx! {
-                        SeatGraphLayers {
-                            nodes,
-                            node_view,
-                            on_node_click,
-                            edge_view,
-                            on_edge_click,
-                        }
-                    },
-                }
-                ConnectionLine {}
-            },
-            {children}
-        }
-    }
+    canvas.inner.on_drag_move = Some(on_drag_move);
+    canvas.inner.on_canvas_key_down = Some(on_canvas_key_down);
+    canvas.inner.render(core)
 }
 
 /// The node layer sandwiched between seat-anchored edges and their beads.
@@ -945,18 +1003,6 @@ fn SeatGraphLayers<T: Clone + PartialEq + 'static>(
             }
         }
     }
-}
-
-/// Hands the canvas's core out to the owning [`Flow`], which renders above
-/// the canvas and so cannot `use_context` it.
-#[component]
-fn CoreProbe(attach_core: Signal<Option<FlowCore>>) -> Element {
-    let core = use_context::<FlowCore>();
-    let mut attach_core = attach_core;
-    if attach_core.peek().is_none() {
-        attach_core.set(Some(core));
-    }
-    rsx! {}
 }
 
 /// The pannable/zoomable transform layer. Isolated so per-frame viewport
