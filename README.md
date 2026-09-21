@@ -11,7 +11,8 @@ and you can render nodes and edges with your own components.
 ![dioxus-flow demo](assets/screenshot.png)
 
 *The demo app: custom card nodes, edge labels, an animated edge, a custom-styled
-edge, auto layout, minimap, and controls. Run it with `cd demo && dx serve`.*
+edge, auto layout, minimap, and controls. [Try the live demo](https://xiangpenghao.github.io/dioxus-flow/)
+or run it with `cd demo && dx serve`.*
 
 ## Features
 
